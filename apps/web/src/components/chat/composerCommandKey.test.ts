@@ -1,8 +1,9 @@
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { DraftId } from "../../composerDraftStore";
+import { composerTargetKey, DraftId } from "../../composerDraftStore";
 import { composerCommandKeyHandler } from "./composerCommandKey";
+import { buildComposerPromptHistoryEntries } from "./composerPromptHistory";
 
 function setup(prompt: string, composerRichTextEnabled: boolean) {
   const applyPromptReplacement = vi.fn(() => true);
@@ -25,16 +26,12 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
     followUpBehavior: "queue",
     isSoftwareKeyboardOpen: false,
     isLiteralPendingAnswer: false,
-    pendingUserInputs: [],
-    promptHistoryEntries: [],
+    readPromptHistory: () => ({ entries: [], earlier: null }),
+    canRecallPromptHistory: () => false,
+    pendingPromptHistoryRef: { current: null },
     promptHistoryPositionRef: { current: null },
     composerDraftTarget: DraftId.make("draft"),
     promptRef: { current: prompt },
-    composerImagesRef: { current: [] },
-    composerFilesRef: { current: [] },
-    composerTerminalContextsRef: { current: [] },
-    composerPreviewAnnotations: [],
-    composerReviewComments: [],
     composerEditorRef: {
       current: {
         focus: vi.fn(),
@@ -72,6 +69,7 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
     dismissPromptSuggestion: vi.fn(),
   };
   return {
+    input,
     onKey: composerCommandKeyHandler(input),
     applyPromptReplacement,
     submitComposer,
@@ -92,5 +90,47 @@ describe.each([false, true])("composer list keys (rich text: %s)", (richText) =>
     onKey(key, keyEvent(key, shift));
     expect(applyPromptReplacement).toHaveBeenCalledTimes(richText ? 1 : 0);
     expect(submitComposer).not.toHaveBeenCalled();
+  });
+});
+
+it("keeps ArrowUp in the editor after a recalled prompt changes outside the editor", () => {
+  const { input } = setup("Edited prompt", true);
+  const load = vi.fn(() => Promise.resolve());
+  const onKey = composerCommandKeyHandler({
+    ...input,
+    canRecallPromptHistory: () => true,
+    readPromptHistory: () => ({ entries: [], earlier: { cursor: "older", load } }),
+    promptHistoryPositionRef: {
+      current: {
+        targetKey: composerTargetKey(input.composerDraftTarget),
+        position: { entryId: "last-loaded-prompt", recalled: "Original prompt", draft: "" },
+      },
+    },
+  });
+
+  const handled = onKey("ArrowUp", keyEvent("ArrowUp", false));
+  input.pendingPromptHistoryRef.current = null;
+
+  expect(load).not.toHaveBeenCalled();
+  expect(handled).toBe(false);
+});
+
+it("recalls a prompt from a non-empty draft and keeps the draft", () => {
+  const { input } = setup("typing", true);
+  const onKey = composerCommandKeyHandler({
+    ...input,
+    canRecallPromptHistory: () => true,
+    readPromptHistory: () => ({
+      entries: buildComposerPromptHistoryEntries([{ id: "m1", role: "user", text: "older" }]),
+      earlier: null,
+    }),
+  });
+
+  expect(onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+  expect(input.setComposerDraftPrompt).toHaveBeenCalledWith(input.composerDraftTarget, "older");
+  expect(input.promptHistoryPositionRef.current?.position).toMatchObject({
+    entryId: "m1",
+    recalled: "older",
+    draft: "typing",
   });
 });
