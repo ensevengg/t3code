@@ -91,7 +91,9 @@ function addScopedListener<Args extends ReadonlyArray<unknown>>(
   ).pipe(Effect.asVoid);
 }
 
-const SHUTDOWN_TIMEOUT = Duration.seconds(10);
+// Must stay above the repeated-quit stall threshold so a second Quit still
+// forces the app closed; the installer only needs the process to exit.
+const SHUTDOWN_TIMEOUT = Duration.seconds(15);
 
 const requestDesktopShutdownAndWait = Effect.fn("desktop.lifecycle.requestShutdownAndWait")(
   function* (
