@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
 import {
   CommandId,
@@ -21,7 +22,14 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
+import * as OpenCode2Adapter from "@t3tools/provider-opencode/server/v2/adapter";
+import * as OpenCode2Client from "@t3tools/provider-opencode/server/v2/OpenCode2Client";
+import * as OpenCode2Server from "@t3tools/provider-opencode/server/v2/OpenCode2Server";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -30,7 +38,10 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -61,6 +72,7 @@ import {
   turnItemUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
@@ -948,6 +960,141 @@ it.effect(
     }).pipe(Effect.provide(makeLayer())),
 );
 
+it.effect.each([
+  { step: "that ran the cut command stops the restart's run", target: "awaiting", stops: true },
+  { step: "that had finished leaves the restart's run alone", target: "later", stops: false },
+  {
+    step: "that ran the cut command stops a continuation still to start",
+    target: "awaiting",
+    stops: true,
+    pending: true,
+  },
+  {
+    step: "that had finished leaves a continuation still to start alone",
+    target: "later",
+    stops: false,
+    pending: true,
+  },
+])("interruptThread following a restart from a run $step", ({ target, stops, pending }) =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const threadId = ThreadId.make("thread:restart-interrupt");
+    const projectId = ProjectId.make("project:restart-interrupt");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId,
+      projectId,
+      title: "Restart interrupt",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const { run: started, now } = yield* startRunningTurn(threadId);
+    const providerThreadId = started.providerThreadId!;
+    const awaiting = makeRun(threadId, RunId.make("awaiting"), now, {
+      ordinal: 2,
+      providerThreadId,
+      rootNodeId: started.rootNodeId,
+    });
+    const later = makeRun(threadId, RunId.make("later"), now, {
+      ordinal: 3,
+      providerThreadId,
+      rootNodeId: started.rootNodeId,
+      restartCancelledBackgroundWork: [
+        { kind: "shell", label: "build", awaited: true, runId: awaiting.id },
+      ],
+    });
+    const continuation = {
+      ...started,
+      ordinal: 4,
+      restartContinuationOfRunId: later.id,
+    };
+    yield* sink.writeWithEffects({
+      events: [
+        runEvent("awaiting", "run.created", awaiting),
+        runEvent("later", "run.created", later),
+        runEvent(
+          "continuation",
+          "run.updated",
+          pending ? { ...started, status: "completed", completedAt: now } : continuation,
+        ),
+      ],
+      effects: pending
+        ? [
+            {
+              id: `effect:restart-continuation:${later.id}`,
+              commandId: CommandId.make("continue"),
+              threadId,
+              request: { type: "provider-runtime.continue", sourceRunId: later.id },
+            },
+          ]
+        : [],
+    });
+
+    const result = yield* threads.interruptThread({
+      projectId,
+      threadId,
+      commandId: CommandId.make("cancel-step"),
+      runId: RunId.make(target),
+      followRestart: true,
+    });
+
+    expect(result).toMatchObject(
+      stops
+        ? { type: "interrupt_requested", run: { id: pending ? awaiting.id : continuation.id } }
+        : { type: "already_terminal", run: { id: later.id } },
+    );
+    if (!stops) return;
+
+    if (pending) {
+      // The effect was already on its way when the cancel committed.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("late-continuation"),
+        threadId,
+        messageId: MessageId.make("late-continuation"),
+        text: "Restart the build",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+        restartContinuationOfRunId: later.id,
+      });
+      const { runs, turnItems } = yield* threads.getThreadRecords(threadId, ["runs", "turnItems"]);
+      expect(runs.some((run) => run.restartContinuationOfRunId === later.id)).toBe(false);
+      expect(
+        turnItems.flatMap((item) => (item.type === "run_interrupt_request" ? [item.runId] : [])),
+      ).toEqual([awaiting.id]);
+      return;
+    }
+    yield* sink.write({
+      events: [
+        runEvent("stopped", "run.updated", {
+          ...continuation,
+          status: "interrupted",
+          completedAt: now,
+        }),
+      ],
+    });
+    // The other step's turn keeps its own ending.
+    const waited = yield* threads.waitForThread({
+      projectId,
+      threadId,
+      runId: later.id,
+      timeoutMs: 1,
+    });
+    expect(waited.run).toMatchObject({ id: later.id, status: "completed" });
+  }).pipe(Effect.provide(makeLayer())),
+);
+
 // Every run here has ended; `older` sits below the child's newest run.
 it.effect.each([
   { label: "leaves a finished child alone", stopped: false },
@@ -1053,6 +1200,77 @@ it.effect.each([
   }).pipe(Effect.provide(makeLayer())),
 );
 
+it.effect("stopDelegatedTasks reads no finished child on its own", () =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const sink = yield* EventSink.EventSinkV2;
+    const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+    const now = yield* DateTime.now;
+    const stopFamily = Effect.fnUntraced(function* (finished: number) {
+      const parentId = ThreadId.make(`thread:stop-${finished}`);
+      // Its own records look finished, but the parent's task is still running.
+      const busyId = ThreadId.make(`${parentId}:busy`);
+      const childIds = [
+        ...Array.from({ length: finished }, (_, index) => ThreadId.make(`${parentId}:${index}`)),
+        busyId,
+      ];
+      yield* sink.write({
+        events: [
+          threadCreatedEvent(parentId, makeThread(parentId, now)),
+          ...childIds.flatMap((childId) => [
+            threadCreatedEvent(`created:${childId}`, makeThread(childId, now)),
+            runEvent(`run:${childId}`, "run.created", makeRun(childId, RunId.make(childId), now)),
+            {
+              id: EventId.make(`task:${childId}`),
+              type: "subagent.updated" as const,
+              threadId: parentId,
+              occurredAt: now,
+              payload: {
+                id: NodeId.make(`task:${childId}`),
+                threadId: parentId,
+                runId: null,
+                parentNodeId: NodeId.make("parent-node"),
+                origin: "app_owned" as const,
+                createdBy: "agent" as const,
+                driver,
+                providerInstanceId: codexInstanceId,
+                providerThreadId: null,
+                childThreadId: childId,
+                nativeTaskRef: null,
+                prompt: "Do child work",
+                title: null,
+                model: null,
+                status: childId === busyId ? ("running" as const) : ("completed" as const),
+                result: childId === busyId ? null : "Done",
+                startedAt: now,
+                completedAt: childId === busyId ? null : now,
+                updatedAt: now,
+              },
+            },
+          ]),
+        ],
+      });
+      let queries = 0;
+      const tracer = Tracer.make({
+        span(options) {
+          if (options.name === "sqlite") queries += 1;
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      const commandId = CommandId.make(parentId);
+      yield* threads
+        .stopDelegatedTasks({ threadId: parentId, commandId })
+        .pipe(Effect.withTracer(tracer));
+      const stopped = yield* receipts.getByCommandId(CommandId.make(`${commandId}:stop:${busyId}`));
+      expect(Option.isSome(stopped)).toBe(true);
+      return queries;
+    });
+    const one = yield* stopFamily(1);
+    expect(one).toBeGreaterThan(0);
+    expect(yield* stopFamily(20)).toBe(one);
+  }).pipe(Effect.provide(makeLayer())),
+);
+
 it.effect("forceStopThread refuses once a newer run has started without killing anything", () => {
   const projectId = ProjectId.make("project:thread-management:force-stop");
   const threadId = ThreadId.make("thread:thread-management:force-stop");
@@ -1125,6 +1343,124 @@ it.effect("forceStopThread refuses once a newer run has started without killing 
     expect(killed).toBe(false);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("forceStopThread ends the OpenCode server when no other thread is working", () =>
+  Effect.gen(function* () {
+    const instanceId = ProviderInstanceId.make("opencode");
+    const selection = { instanceId, model: "opencode/big-pickle" };
+    const threadId = ThreadId.make("thread:force-stop-opencode");
+    const providerSessionId = ProviderSessionId.make("provider-session:force-stop-opencode");
+    let running = 0;
+    const server = yield* OpenCode2Server.make({
+      binaryPath: "opencode",
+      serverUrl: "",
+      serverPassword: "",
+      directory: "/project",
+      environment: {},
+    }).pipe(
+      Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+        startOpenCodeServerProcess: ({
+          verify,
+        }: Parameters<
+          OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
+        >[0]) =>
+          Effect.gen(function* () {
+            const url = "http://127.0.0.1:4096";
+            yield* Effect.acquireRelease(
+              Effect.sync(() => (running += 1)),
+              () => Effect.sync(() => (running -= 1)),
+            );
+            const version = yield* verify!(url);
+            // A frozen process never exits by itself and still counts as running.
+            return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
+          }),
+      } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
+      Effect.provide(
+        OpenCode2Client.layer.pipe(
+          Layer.provide(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request, url) =>
+                Effect.sync(() =>
+                  HttpClientResponse.fromWeb(
+                    request,
+                    url.pathname === "/api/event"
+                      ? new Response(new ReadableStream(), {
+                          headers: { "content-type": "text/event-stream" },
+                        })
+                      : Response.json(
+                          url.pathname === "/api/info"
+                            ? { version: "2.0.18", pid: 1, urls: [], paths: { tmp: "/tmp" } }
+                            : { location: { directory: "/project" }, data: [] },
+                        ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    const adapter = yield* OpenCode2Adapter.make(instanceId).pipe(
+      Effect.provideService(OpenCode2Server.OpenCode2Server, server),
+      Effect.provide(
+        Layer.mergeAll(
+          TestProviderHost.layer(),
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          ProviderContinuationRequests.layer,
+        ),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          threadCreatedEvent("force-stop-opencode:thread", {
+            ...makeThread(threadId, now),
+            modelSelection: selection,
+            providerInstanceId: instanceId,
+          }),
+        ],
+      });
+      yield* sessions
+        .open({
+          threadId,
+          providerSessionId,
+          modelSelection: selection,
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          },
+        })
+        .pipe(Effect.scoped);
+      yield* sink.write({
+        events: [
+          providerThreadUpdatedEvent(
+            "force-stop-opencode:provider-thread",
+            makeProviderThread(threadId, ProviderThreadId.make("pt:force-stop-opencode"), now, {
+              driver: adapter.driver,
+              providerInstanceId: instanceId,
+              providerSessionId,
+            }),
+          ),
+        ],
+      });
+      expect(running).toBe(1);
+
+      expect(yield* threads.forceStopThread({ threadId })).toEqual({
+        outcome: "released",
+        sharedWithThreadIds: [],
+      });
+      expect(running).toBe(0);
+    }).pipe(Effect.provide(makeLayer({ adapters: [adapter] })));
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
 
 it.effect("item, timeline and transcript reads carry a running command's live output", () => {
   const projectId = ProjectId.make("project:thread-management:live-output");
