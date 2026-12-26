@@ -38,6 +38,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
@@ -74,6 +75,7 @@ import {
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import { runOutcome } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 const driver = ProviderDriverKind.make("codex");
@@ -813,51 +815,58 @@ it.effect("waitForThread settles once Stop discards the promoted message's unrea
   }).pipe(Effect.provide(makeLayer())),
 );
 
+// The first run awaits a command that a later message's run leaves open.
+const awaitedCommandBeforeLaterRun = Effect.gen(function* () {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const sink = yield* EventSink.EventSinkV2;
+  const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+  const now = yield* DateTime.now;
+  const thread = makeThread(ThreadId.make("thread:restart-wait"), now);
+  const session = makeProviderSession(ProviderSessionId.make("session:restart-wait"), now);
+  const providerThreadId = ProviderThreadId.make("provider-thread:restart-wait");
+  const awaiting = makeRun(thread.id, RunId.make("awaiting"), now, { providerThreadId });
+  const later = makeRun(thread.id, RunId.make("later"), now, { ordinal: 2, providerThreadId });
+  yield* sink.write({
+    events: [
+      threadCreatedEvent("thread", thread),
+      {
+        id: EventId.make("session"),
+        type: "provider-session.attached",
+        threadId: thread.id,
+        driver: session.driver,
+        providerInstanceId: session.providerInstanceId,
+        occurredAt: now,
+        payload: session,
+      },
+      ...[awaiting, later].flatMap((run) => [
+        runEvent(`run:${run.id}`, "run.created", run),
+        messageUpdatedEvent(
+          `message:${run.id}`,
+          makeMessage(thread.id, run.userMessageId, now, { role: "user", runId: run.id }),
+        ),
+      ]),
+      providerThreadUpdatedEvent(
+        "roster",
+        makeProviderThread(thread.id, providerThreadId, now, {
+          providerSessionId: session.id,
+          nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
+          lastRunOrdinal: 2,
+          pendingBackgroundTasks: [
+            { taskId: "build", kind: "command", awaited: true, runId: awaiting.id },
+          ],
+        }),
+      ),
+    ],
+  });
+  return { threads, sink, recovery, now, thread, providerThreadId, awaiting, later };
+});
+
 it.effect(
   "waitForThread holds a run whose awaited command a restart cut after a later message",
   () =>
     Effect.gen(function* () {
-      const threads = yield* ThreadManagementService.ThreadManagementService;
-      const sink = yield* EventSink.EventSinkV2;
-      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
-      const now = yield* DateTime.now;
-      const thread = makeThread(ThreadId.make("thread:restart-wait"), now);
-      const session = makeProviderSession(ProviderSessionId.make("session:restart-wait"), now);
-      const providerThreadId = ProviderThreadId.make("provider-thread:restart-wait");
-      const awaiting = makeRun(thread.id, RunId.make("awaiting"), now, { providerThreadId });
-      const later = makeRun(thread.id, RunId.make("later"), now, { ordinal: 2, providerThreadId });
-      yield* sink.write({
-        events: [
-          threadCreatedEvent("thread", thread),
-          {
-            id: EventId.make("session"),
-            type: "provider-session.attached",
-            threadId: thread.id,
-            driver: session.driver,
-            providerInstanceId: session.providerInstanceId,
-            occurredAt: now,
-            payload: session,
-          },
-          ...[awaiting, later].flatMap((run) => [
-            runEvent(`run:${run.id}`, "run.created", run),
-            messageUpdatedEvent(
-              `message:${run.id}`,
-              makeMessage(thread.id, run.userMessageId, now, { role: "user", runId: run.id }),
-            ),
-          ]),
-          providerThreadUpdatedEvent(
-            "roster",
-            makeProviderThread(thread.id, providerThreadId, now, {
-              providerSessionId: session.id,
-              nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
-              lastRunOrdinal: 2,
-              pendingBackgroundTasks: [
-                { taskId: "build", kind: "command", awaited: true, runId: awaiting.id },
-              ],
-            }),
-          ),
-        ],
-      });
+      const { threads, sink, recovery, now, thread, providerThreadId, awaiting, later } =
+        yield* awaitedCommandBeforeLaterRun;
       const wait = threads.waitForThread({
         threadId: thread.id,
         projectId: thread.projectId,
@@ -957,6 +966,157 @@ it.effect(
         ],
       });
       expect((yield* waitUnscoped).resultRun?.id).toBe("wake-2");
+    }).pipe(Effect.provide(makeLayer())),
+);
+
+it.effect(
+  "waitForThread names the reporting run when a delegated completion wake says nothing",
+  () =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const thread = makeThread(ThreadId.make("thread:silent-completion-wake"), now);
+      const parent = makeRun(thread.id, RunId.make("parent"), now);
+      const wake = makeRun(thread.id, RunId.make("wake"), now, { ordinal: 2 });
+      yield* sink.write({
+        events: [
+          threadCreatedEvent("thread", thread),
+          runEvent("run:parent", "run.created", parent),
+          messageUpdatedEvent(
+            "message:parent",
+            makeMessage(thread.id, parent.userMessageId, now, { role: "user", runId: parent.id }),
+          ),
+          turnItemUpdatedEvent(
+            "reply:parent",
+            makeTurnItem(thread.id, TurnItemId.make("reply:parent"), now, {
+              type: "assistant_message",
+              messageId: MessageId.make("answer:parent"),
+              runId: parent.id,
+              text: "FINAL",
+              streaming: false,
+            }),
+          ),
+          runEvent("run:wake", "run.created", wake),
+          messageUpdatedEvent(
+            "message:wake",
+            makeMessage(thread.id, wake.userMessageId, now, {
+              role: "user",
+              runId: wake.id,
+              delegatedCompletion: {
+                parentRunId: parent.id,
+                generation: 1,
+                taskIds: [NodeId.make("task")],
+              },
+            }),
+          ),
+        ],
+      });
+      const wait = (runId?: RunId) =>
+        threads
+          .waitForThread({
+            threadId: thread.id,
+            projectId: thread.projectId,
+            ...(runId === undefined ? {} : { runId }),
+            untilDelegatedWorkSettled: true,
+            timeoutMs: 1000,
+          })
+          .pipe(Effect.map(({ resultRun }) => resultRun?.id));
+      expect([yield* wait(parent.id), yield* wait()]).toEqual([parent.id, parent.id]);
+    }).pipe(Effect.provide(makeLayer())),
+);
+
+it.effect(
+  "waitForThread answers for a finished run while a restart reruns an earlier run's command",
+  () =>
+    Effect.gen(function* () {
+      const { threads, sink, recovery, now, thread, providerThreadId, awaiting, later } =
+        yield* awaitedCommandBeforeLaterRun;
+      yield* recovery.reconcile("startup");
+      yield* sink.commitCommand({
+        commandId: CommandId.make("continued"),
+        threadId: thread.id,
+        commandType: "message.dispatch",
+        acceptedAt: now,
+        events: [
+          runEvent(
+            "run:continuation",
+            "run.created",
+            makeRun(thread.id, RunId.make("continuation"), now, {
+              ordinal: 3,
+              providerThreadId,
+              restartContinuationOfRunId: later.id,
+              status: "running",
+              completedAt: null,
+            }),
+          ),
+        ],
+        effects: [],
+        cancelUnsettledEffects: {
+          effectTypes: ["provider-runtime.continue"],
+          reason: "The continuation ran.",
+        },
+      });
+
+      const waiter = yield* threads
+        .waitForThread({
+          threadId: thread.id,
+          projectId: thread.projectId,
+          runId: later.id,
+          untilDelegatedWorkSettled: true,
+          timeoutMs: 1000,
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust(1000);
+      const waited = yield* Fiber.join(waiter);
+      expect({ timedOut: waited.timedOut, resultRun: waited.resultRun?.id }).toEqual({
+        timedOut: false,
+        resultRun: later.id,
+      });
+      expect(runOutcome(waited.resultRun!)).toBe("completed");
+
+      // The rerun command finishes and wakes the agent, which reports for the earlier run.
+      const wake = makeRun(thread.id, RunId.make("wake"), now, { ordinal: 4, providerThreadId });
+      yield* sink.write({
+        events: [
+          runEvent(
+            "run:continuation:done",
+            "run.updated",
+            makeRun(thread.id, RunId.make("continuation"), now, {
+              ordinal: 3,
+              providerThreadId,
+              restartContinuationOfRunId: later.id,
+            }),
+          ),
+          runEvent("run:wake", "run.created", wake),
+          messageUpdatedEvent(
+            "message:wake",
+            makeMessage(thread.id, wake.userMessageId, now, {
+              role: "user",
+              runId: wake.id,
+              notification: {
+                source: { kind: "command", commandCount: 1 },
+                outcome: "completed",
+                summary: "Build finished",
+              },
+            }),
+          ),
+        ],
+      });
+      const resultFor = (runId: RunId) =>
+        threads
+          .waitForThread({
+            threadId: thread.id,
+            projectId: thread.projectId,
+            runId,
+            untilDelegatedWorkSettled: true,
+            timeoutMs: 1000,
+          })
+          .pipe(Effect.map(({ resultRun }) => resultRun?.id));
+      expect([yield* resultFor(later.id), yield* resultFor(awaiting.id)]).toEqual([
+        later.id,
+        wake.id,
+      ]);
     }).pipe(Effect.provide(makeLayer())),
 );
 
@@ -1270,6 +1430,189 @@ it.effect("stopDelegatedTasks reads no finished child on its own", () =>
     expect(yield* stopFamily(20)).toBe(one);
   }).pipe(Effect.provide(makeLayer())),
 );
+
+it.effect.each(["active read", "dispatch"] as const)(
+  "interruptThread reports a named run that finishes before %s",
+  (phase) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("thread:interrupt-race");
+      const projectId = ProjectId.make("project:interrupt-race");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create"),
+        threadId,
+        projectId,
+        title: "Interrupt race",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const { run, now } = yield* startRunningTurn(threadId);
+      const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+      const finish = sink.write({
+        events: [
+          {
+            id: EventId.make("turn-completed"),
+            type: "provider-turn.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...turn, status: "completed", completedAt: now },
+          },
+          runEvent("run-completed", "run.updated", {
+            ...run,
+            status: "completed",
+            completedAt: now,
+          }),
+        ],
+      });
+      const dispatch = orchestrator.dispatch;
+      const read = orchestrator.getThreadRecords;
+      const finishFirst =
+        phase === "active read"
+          ? vi
+              .spyOn(orchestrator, "getThreadRecords")
+              .mockImplementationOnce((...args) =>
+                read(...args).pipe(Effect.tap(() => finish.pipe(Effect.orDie))),
+              )
+          : vi
+              .spyOn(orchestrator, "dispatch")
+              .mockImplementation((command) =>
+                finish.pipe(Effect.orDie, Effect.andThen(dispatch(command))),
+              );
+      yield* Effect.addFinalizer(() => Effect.sync(() => finishFirst.mockRestore()));
+
+      const result = yield* threads.interruptThread({
+        projectId,
+        threadId,
+        commandId: CommandId.make("interrupt"),
+        runId: run.id,
+      });
+
+      expect(result).toMatchObject({
+        type: "already_terminal",
+        run: { id: run.id, status: "completed" },
+      });
+    }).pipe(Effect.provide(makeLayer())),
+);
+
+it.effect("a background wait does not read the provider threads of the thread's subagents", () => {
+  const providerSessionId = ProviderSessionId.make("session:coordinator");
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:coordinator");
+    const providerThread = makeProviderThread(
+      threadId,
+      ProviderThreadId.make("provider-thread:coordinator"),
+      now,
+      { providerSessionId },
+    );
+    const childThreadId = ThreadId.make("thread:finished-child");
+    const childProviderThread = makeProviderThread(
+      childThreadId,
+      ProviderThreadId.make("provider-thread:finished-child"),
+      now,
+    );
+    yield* sink.write({
+      events: [
+        threadCreatedEvent(
+          "coordinator",
+          makeThread(threadId, now, { activeProviderThreadId: providerThread.id }),
+        ),
+        providerThreadUpdatedEvent("coordinator-provider-thread", providerThread),
+        threadCreatedEvent("child", makeThread(childThreadId, now)),
+        providerThreadUpdatedEvent("child-provider-thread", childProviderThread),
+        {
+          id: EventId.make("task"),
+          type: "subagent.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: NodeId.make("task"),
+            threadId,
+            runId: null,
+            parentNodeId: NodeId.make("parent-node"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId: codexInstanceId,
+            providerThreadId: childProviderThread.id,
+            childThreadId,
+            nativeTaskRef: null,
+            prompt: "Do child work",
+            title: null,
+            model: null,
+            status: "completed",
+            result: "Done",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        },
+      ],
+    });
+    yield* sessions.open({
+      threadId,
+      providerSessionId,
+      modelSelection,
+      runtimePolicy: {
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      },
+    });
+
+    // Reading this provider thread fails.
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads
+      SET payload_json = '{"obsolete":true}' WHERE provider_thread_id = ${childProviderThread.id}`;
+
+    const result = yield* threads.awaitBackgroundTasks({
+      threadId,
+      taskIds: ["build"],
+      awaited: true,
+    });
+    expect(result).toEqual({ matched: ["build"], unmatched: [] });
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      makeLayer({
+        adapters: [
+          {
+            ...makeStubAdapter(codexInstanceId),
+            openSession: () =>
+              Effect.map(
+                DateTime.now,
+                (now) =>
+                  ({
+                    instanceId: codexInstanceId,
+                    driver,
+                    providerSessionId,
+                    providerSession: makeProviderSession(providerSessionId, now),
+                    events: Stream.never,
+                    awaitBackgroundTasks: ({
+                      taskIds,
+                    }: {
+                      readonly taskIds: ReadonlyArray<string>;
+                    }) => Effect.succeed({ matched: taskIds }),
+                  }) as unknown as ProviderAdapter.ProviderAdapterSessionRuntime,
+              ),
+          },
+        ],
+      }),
+    ),
+  );
+});
 
 it.effect("forceStopThread refuses once a newer run has started without killing anything", () => {
   const projectId = ProjectId.make("project:thread-management:force-stop");
