@@ -12,7 +12,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
-import { makeCursorAdapter } from "./adapter.ts";
+import { type CursorAdapterOptions, makeCursorAdapter } from "./adapter.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 
 export const CURSOR_PLATFORM_LAYER = Layer.mergeAll(
@@ -54,6 +54,8 @@ export interface FakeCursorRunnerOptions {
   readonly readContextUsage?: CursorAgentSdk.CursorAgentSdkSession["readContextUsage"];
   readonly runCheckpointed?: CursorAgentSdk.CursorAgentSdkSession["runCheckpointed"];
   readonly rewindAfterRun?: CursorAgentSdk.CursorAgentSdkSession["rewindAfterRun"];
+  readonly readGoal?: CursorAgentSdk.CursorAgentSdkSession["readGoal"];
+  readonly clearGoal?: CursorAgentSdk.CursorAgentSdkSession["clearGoal"];
 }
 
 export const makeCursorRunner = (
@@ -81,6 +83,8 @@ export const makeCursorRunner = (
             ...(options.rewindAfterRun === undefined
               ? {}
               : { rewindAfterRun: options.rewindAfterRun }),
+            ...(options.readGoal === undefined ? {} : { readGoal: options.readGoal }),
+            ...(options.clearGoal === undefined ? {} : { clearGoal: options.clearGoal }),
             send: Effect.fn("CursorFake.send")(function* (sendInput) {
               const sendIndex = ++runCounter;
               const runId = `native-cursor-run-${sendIndex}`;
@@ -131,6 +135,7 @@ export const openCursorHarness = Effect.fn("CursorTest.openHarness")(function* (
     readonly model?: string;
     readonly modelSelection?: ModelSelection;
     readonly cwd?: string;
+    readonly readUsageLimits?: CursorAdapterOptions["readUsageLimits"];
     readonly environment?: Record<string, string>;
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
     readonly continuationRequests?: ReturnType<
@@ -157,6 +162,7 @@ export const openCursorHarness = Effect.fn("CursorTest.openHarness")(function* (
   let adapterEffect = makeCursorAdapter({
     instanceId,
     environment: { HOME: workspace, ...options.environment },
+    ...(options.readUsageLimits ? { readUsageLimits: options.readUsageLimits } : {}),
   }).pipe(
     Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, runner),
     Effect.provide(TestProviderHost.layer({ cwd: workspace })),
